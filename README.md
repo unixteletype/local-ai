@@ -32,3 +32,19 @@ For interactive chat, omit the prompt. Use /clear and /exit. Add --stats for tim
 Pin this repository as a Nix flake input and use its ask-fast package. Call the binary as a subprocess with an argument array and a timeout. Keep database queries, permissions and application-specific actions in the consuming project.
 
 Run `cargo test --locked` for the offline unit suite after fetching dependencies.
+
+## Local patch worker
+
+Build with Nix. The worker uses the same loopback MLX endpoint. From the project root, enqueue a small Rust change using a 1-based inclusive line range. For example, if lines 10 through 20 contain the whole function:
+
+```sh
+./result/bin/local-worker add src/lib.rs 10:20 'Add a doc comment describing empty input'
+./result/bin/local-worker once
+./result/bin/local-worker status
+```
+
+An optional final argument requires a new literal fragment in the proposal. This is a text check only. Use a user scheduler to run `once` every minute. Each invocation takes one queued task under an exclusive lock. Empty queues make no inference requests. Use `pause` to stop picking up new jobs and `resume` to allow them. Interrupted tasks are marked for inspection on the next invocation.
+
+Only submit non-sensitive UTF-8 source. The private queue at `~/.local/state/local-ai/jobs` keeps the whole source snapshot (up to 64 KiB), task and results until you remove them. Only the selected lines, task, optional constraint and possible parser feedback go to the model. Prompts are capped at 8192 bytes before retries. Each attempt requests up to 768 tokens. The same user queue serves all projects.
+
+A review folder contains a unified diff against the snapshot. Review it against the right project, then check applicability with `git apply --check`. The worker checks syntax with rustfmt and can retry once. It never executes generated programs, runs project tests, applies edits, commits or publishes. Review and test changes separately. A parseable patch can still be wrong.

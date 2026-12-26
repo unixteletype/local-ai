@@ -9,6 +9,8 @@
           version = "0.1.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          WORKER_FMT = "${pkgs.rustfmt}/bin/rustfmt";
+          WORKER_DIFF = "${pkgs.diffutils}/bin/diff";
         };
         default = ask-fast;
       });

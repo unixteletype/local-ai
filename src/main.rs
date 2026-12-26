@@ -87,7 +87,9 @@ fn helper(role: &str, input: &str) -> Result<String> {
     let task = match role {
         "triage" => "Identify the first actionable error and cite its location if present.",
         "tests" => "Suggest two specific edge cases with expected results.",
-        "review" => "Check empty inputs, indexing and missing preconditions. Give a concrete failing input and explain the failure, or say no clear issue.",
+        "review" => {
+            "Check empty inputs, indexing and missing preconditions. Give a concrete failing input and explain the failure, or say no clear issue."
+        }
         _ => return Err("Choose triage, tests or review".into()),
     };
     if input.trim().is_empty() || input.len() > 8192 {
@@ -105,6 +107,7 @@ fn bounded_helper() {
     assert!(helper("exec", "x").is_err());
     assert!(helper("tests", &"a".repeat(8193)).is_err());
     assert!(helper("triage", "failed").unwrap().ends_with("failed"));
+    assert!(helper("tests", "\n").is_err());
 }
 
 fn run() -> Result<()> {

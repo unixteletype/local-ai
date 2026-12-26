@@ -2,6 +2,7 @@
 name = "ask-fast"
 version = "0.1.0"
 edition = "2024"
+default-run = "ask-fast"
 
 [dependencies]
 ureq = {version="3.3", default-features=false, features=["json"]}
