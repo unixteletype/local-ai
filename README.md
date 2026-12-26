@@ -42,6 +42,11 @@ the task using local memory. It needs no GitHub credentials.
 nix run '.#local-team' -- --demo
 ```
 
+For a different three-file task with signed integer boundary cases and
+saturating arithmetic, run `nix run '.#local-team' -- --demo-restock`.
+Both demos require only the local inference endpoint. They verify a specific
+fixture, not general coding intelligence, and do not modify your repositories.
+
 For your own project, build the command in this repository first. Then run it
 from the root of a clean, **trusted** Cargo checkout with a committed Cargo.lock,
 cached dependencies and a failing test. Existing build scripts and tests run
@@ -87,7 +92,13 @@ separate from any scheduled worker. Do not submit sensitive goals, code or test 
 
 Pin this repository as a Nix flake input and use its ask-fast package. Call the binary as a subprocess with an argument array and a timeout. Keep database queries, permissions and application-specific actions in the consuming project.
 
-Run `cargo test --locked` for the offline unit suite after fetching dependencies.
+Run `nix flake check --offline` to build the Rust package (including its tests)
+and run the Python coordinator regression suite with isolated temporary Git and
+Cargo projects. No model, service, or API key is needed. The pinned dependencies
+must already be available in the Nix store for offline operation. The same checks
+are declared for Apple Silicon macOS and x86_64 Linux; run them natively on each.
+
+Run `cargo test --locked` for the Rust unit suite after fetching dependencies.
 
 ## Local patch worker
 

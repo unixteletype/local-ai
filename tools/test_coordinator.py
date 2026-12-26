@@ -61,6 +61,28 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(second["review_calls"], 1)
         self.assertEqual(second["controls"], first["controls"])
 
+    def test_unseen_three_file_restock_case(self):
+        goal = ("Clamp stock counts to 0 through 500 inclusive, and "
+                "increase replenishment by 5 using saturating addition, and "
+                "enforce package sizes between 2 and 12 inclusive.")
+        scope = ["src/stock.rs:stock", "src/replenish.rs:replenish", "src/pack.rs:pack"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fixture(root, case="restock")
+            self.roles.plan = json.dumps(dict(zip("ABC", goal.split(", and "))))
+            self.roles.answers = {"count": "count.clamp(0, 500)",
+                                  "amount": "amount.saturating_add(5)",
+                                  "size": "size.clamp(2, 12)"}
+            first = coordinate(root, goal, scope, self.roles)
+            self.assertEqual(first["controls"], dict(A="test", B="test", C="test"))
+            self.assertEqual(first["patch"].count("diff --git"), 3)
+            self.assertEqual(first["worker_jobs"], 3)
+            again = coordinate(root, goal, scope, self.roles)
+            self.assertEqual(again["patch"], first["patch"])
+            self.assertEqual(again["worker_jobs"], 0)
+            self.assertEqual(again["review_calls"], 1)
+            self.assertEqual(run(["git", "status", "--porcelain"], root), "")
+
     def test_expired_bundle_must_pass_changed_tests(self):
         self.assertIsNotNone(self.team()["patch"])
         self.change_test("assert_eq!(discount::discount(200), 80); assert_eq!(quantity::quantity(0), 1);")
