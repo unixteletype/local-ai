@@ -24,6 +24,7 @@ fn enqueue(
     range: &str,
     task: &str,
     required: Option<&String>,
+    repair: bool,
 ) -> Result<()> {
     if !file.starts_with("src/")
         || !file.ends_with(".rs")
@@ -62,7 +63,7 @@ fn enqueue(
     fs::write(
         tmp.join("job.json"),
         serde_json::to_vec(
-            &json!({"source":source,"file":file,"a":a,"b":b,"task":task,"required":required}),
+            &json!({"source":source,"file":file,"a":a,"b":b,"task":task,"required":required,"repair":repair}),
         )?,
     )?;
     fs::rename(tmp, root.join(format!("{id}.queued")))?;
@@ -70,9 +71,10 @@ fn enqueue(
     Ok(())
 }
 fn replace(source: &str, a: usize, b: usize, answer: &str) -> Result<String> {
-    let text = answer.trim();
-    let code = if text.starts_with("```") {
-        text.split_once('\n')
+    let text = answer.trim_matches('\n');
+    let code = if text.trim().starts_with("```") {
+        text.trim()
+            .split_once('\n')
             .and_then(|(_, s)| s.strip_suffix("```"))
             .ok_or("Bad code fence")?
     } else {
@@ -87,17 +89,25 @@ fn replace(source: &str, a: usize, b: usize, answer: &str) -> Result<String> {
     {
         return Err("Invalid replacement".into());
     }
-    let lines: Vec<_> = source.split_inclusive('\n').collect();
-    if a == 0 || a > b || b > lines.len() {
+    if a == 0 || a > b {
         return Err("Invalid range".into());
+    }
+    let mut lines = source.split_inclusive('\n');
+    let mut offset = 0;
+    let mut start = 0;
+    for n in 1..=b {
+        if n == a {
+            start = offset;
+        }
+        offset += lines.next().ok_or("Invalid range")?.len();
     }
     let output = format!(
         "{}{}\n{}",
-        lines[..a - 1].concat(),
+        &source[..start],
         code.trim_end(),
-        lines[b..].concat()
+        &source[offset..]
     );
-    if output == source {
+    if code.trim() == source[start..offset].trim() {
         return Err("No change".into());
     }
     Ok(output)
@@ -117,15 +127,85 @@ fn generate(prompt: &str) -> Result<String> {
         .with_config()
         .limit(131072)
         .read_json()?;
-    let choice = &data["choices"][0];
+    response_code(&data)
+}
+fn response_code(data: &Value) -> Result<String> {
+    let choice = data["choices"].get(0).ok_or("No model choices")?;
     if choice["finish_reason"] != "stop" {
         return Err("Incomplete model response".into());
     }
     Ok(choice["message"]["content"]
         .as_str()
+        .filter(|c| !c.trim().is_empty())
         .ok_or("Missing code")?
         .into())
 }
+// Check a standalone snapshot without Cargo, linking or running the proposal.
+fn diagnose(dir: &Path, file: &str) -> Result<Option<String>> {
+    let source = fs::read_to_string(dir.join(file))?;
+    if source.contains(['#', '!'])
+        || source
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| matches!(word, "mod" | "extern" | "unsafe"))
+    {
+        return Err(
+            "Repair requires standalone safe Rust without macros, attributes or modules".into(),
+        );
+    }
+    let out = Command::new(option_env!("WORKER_TIMEOUT").unwrap_or("timeout"))
+        .current_dir(dir)
+        .args([
+            "12",
+            option_env!("WORKER_RUSTC").unwrap_or("rustc"),
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=metadata",
+            "--error-format=short",
+            "--cap-lints=allow",
+            "-o",
+            "check.rmeta",
+            file,
+        ])
+        .output()?;
+    if out.status.success() {
+        return Ok(None);
+    }
+    if out.status.code() != Some(1) {
+        return Err("Compiler unavailable or timed out".into());
+    }
+    let errors = String::from_utf8_lossy(&out.stderr);
+    let summary = errors
+        .lines()
+        .filter(|s| s.contains(": error"))
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if summary.is_empty() {
+        return Err("No usable diagnostic".into());
+    }
+    Ok(Some(summary.chars().take(500).collect()))
+}
+
+#[test]
+fn compiler_feedback() {
+    let dir = env::temp_dir().join(format!("local-ai-check-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let check = |s: &str| {
+        fs::write(dir.join("test.rs"), s).unwrap();
+        diagnose(&dir, "test.rs")
+    };
+    assert!(
+        check("fn f(x:i32)->i32{x.clamp(0..=100)}")
+            .unwrap()
+            .unwrap()
+            .contains("E0061")
+    );
+    assert!(check("fn f(x:i32)->i32{x.clamp(0,100)}").unwrap().is_none());
+    assert!(check("mod secret;").is_err());
+    assert!(check("include!(\"other.rs\");").is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn attempt(dir: &Path) -> Result<()> {
     let job: Value = serde_json::from_slice(&fs::read(dir.join("job.json"))?)?;
     let source = job["source"].as_str().ok_or("Missing source")?;
@@ -150,7 +230,19 @@ fn attempt(dir: &Path) -> Result<()> {
         return Err("Select a smaller region".into());
     }
     fs::write(dir.join("before.rs"), source)?;
+    let repair = job["repair"] == true;
+    if repair {
+        let reason = diagnose(dir, "before.rs")?.ok_or("Already type checks")?;
+        fs::write(dir.join("compiler-0.txt"), &reason)?;
+        prompt.push_str(&format!(
+            "\nFix this compiler error while preserving behavior and signature: {reason}"
+        ));
+    }
+    let base_prompt = prompt.clone();
     for round in 1..=2 {
+        if prompt.len() > 8192 {
+            return Err("Feedback exceeds prompt limit".into());
+        }
         let answer = generate(&prompt)?;
         let candidate = match replace(source, a, b, &answer) {
             Ok(c) => c,
@@ -192,6 +284,17 @@ fn attempt(dir: &Path) -> Result<()> {
             ));
             continue;
         }
+        if repair {
+            if let Some(reason) = diagnose(dir, "after.rs")? {
+                fs::write(dir.join(format!("compiler-{round}.txt")), &reason)?;
+                prompt = format!(
+                    "{base_prompt}\nRejected answer: {}\nCompiler: {reason}\nCorrect it.",
+                    answer.chars().take(1200).collect::<String>()
+                );
+                continue;
+            }
+            fs::write(dir.join("typechecked.txt"), format!("round {round}\n"))?;
+        }
         let diff = Command::new(option_env!("WORKER_DIFF").unwrap_or("diff"))
             .current_dir(dir)
             .args([
@@ -217,6 +320,9 @@ fn run() -> Result<()> {
         PathBuf::from(env::var_os("HOME").ok_or("No home")?).join(".local/state/local-ai/jobs");
     private(&root)?;
     let args: Vec<_> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("add" | "repair") if (4..=5).contains(&args.len()) => enqueue(&root, &args[1], &args[2], &args[3],args.get(4),args[0]=="repair"),
+        Some("status") => {
     let mut jobs: Vec<_> = fs::read_dir(&root)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -228,9 +334,6 @@ fn run() -> Result<()> {
         })
         .collect();
     jobs.sort();
-    match args.first().map(String::as_str) {
-        Some("add") if (4..=5).contains(&args.len()) => enqueue(&root, &args[1], &args[2], &args[3],args.get(4)),
-        Some("status") => {
             if root.join("paused").exists(){println!("Paused");}
             for job in jobs {
                 println!("{}", job.display())
@@ -244,7 +347,13 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Some("once") => {
+        Some("once" | "batch") => {
+            let limit = match args[0].as_str() {
+                "once" => 1,
+                _ => args.get(1).filter(|_| args.len()==2)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|n| (1..=8).contains(n)).ok_or("Expected batch size 1..8")?,
+            };
             let lock = File::options()
                 .create(true)
                 .truncate(false)
@@ -270,10 +379,10 @@ fn run() -> Result<()> {
                     _ => {}
                 }
             }
-            if root.join("paused").exists() {
-                return Ok(());
-            }
-            if let Some(job) = pending.into_iter().min() {
+            pending.sort_by_key(|p| p.file_stem().unwrap().to_string_lossy().parse::<u128>().unwrap());
+            let mut failure = None;
+            for job in pending.into_iter().take(limit) {
+                if root.join("paused").try_exists()? {break;}
                 let dir = job.with_extension("running");
                 fs::rename(job, &dir)?;
                 match attempt(&dir) {
@@ -281,14 +390,14 @@ fn run() -> Result<()> {
                     Err(e) => {
                         fs::write(dir.join("failure.txt"), e.to_string())?;
                         fs::rename(&dir, dir.with_extension("failed"))?;
-                        return Err(e);
+                        failure = Some(e);
                     }
                 }
             }
-            Ok(())
+            failure.map_or(Ok(()), Err)
         }
         _ => Err(
-            "local-worker add src/file.rs START:END 'task' [required-fragment] | once | status | pause | resume".into(),
+            "local-worker (add|repair) src/file.rs START:END 'task' [required-fragment] | once | batch N | status | pause | resume".into(),
         ),
     }
 }
@@ -308,4 +417,29 @@ fn boundaries() {
         assert!(replace("b\n", 1, 1, invalid).is_err())
     }
     assert!(replace("x\n", 0, 1, "y").is_err());
+}
+
+#[test]
+fn unicode_ranges() {
+    let src = "a\né\n🦀\nz\n";
+    for a in 1..=4 {
+        for b in a..=4 {
+            let lines: Vec<_> = src.split_inclusive('\n').collect();
+            let expected = format!("{}  new\n{}", lines[..a - 1].concat(), lines[b..].concat());
+            assert_eq!(replace(src, a, b, "  new").unwrap(), expected);
+        }
+    }
+    assert!(replace(src, 2, 5, "x").is_err());
+    assert!(replace("  x\n", 1, 1, "x").is_err());
+}
+#[test]
+fn model_content() {
+    assert!(response_code(&json!({"choices":[]})).is_err());
+    for (finish, text) in [("stop", " "), ("length", "ok"), ("stop", "  ok")] {
+        let data = json!({"choices":[{"finish_reason":finish,"message":{"content":text}}]});
+        assert_eq!(
+            response_code(&data).ok().as_deref(),
+            (finish == "stop" && !text.trim().is_empty()).then_some(text)
+        );
+    }
 }

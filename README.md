@@ -48,3 +48,58 @@ An optional final argument requires a new literal fragment in the proposal. This
 Only submit non-sensitive UTF-8 source. The private queue at `~/.local/state/local-ai/jobs` keeps the whole source snapshot (up to 64 KiB), task and results until you remove them. Only the selected lines, task, optional constraint and possible parser feedback go to the model. Prompts are capped at 8192 bytes before retries. Each attempt requests up to 768 tokens. The same user queue serves all projects.
 
 A review folder contains a unified diff against the snapshot. Review it against the right project, then check applicability with `git apply --check`. The worker checks syntax with rustfmt and can retry once. It never executes generated programs, runs project tests, applies edits, commits or publishes. Review and test changes separately. A parseable patch can still be wrong.
+
+### Processing a backlog
+
+Run `local-worker batch 3` to process up to three queued proposals
+sequentially under one lock. The allowed range is 1–8. A failed proposal
+is recorded and the batch continues, returning a nonzero status if any
+attempt failed. Pause takes effect between jobs. Use `once` for one job.
+Review each diff before applying it. A syntax check cannot verify Rust types.
+
+### Repair a standalone function
+
+Run `local-worker repair src/example.rs 1:3 'Keep the result between 0 and 100'`
+then `local-worker once` if no scheduled worker is running. Repair expects
+a broken standalone file using only the standard library. It rejects # and !
+characters and mod, unsafe and extern tokens, even in comments. Use add for
+general proposals. Only use trusted source snapshots.
+
+The worker checks metadata with rustc (12 seconds per check), passes short
+diagnostics to the local model, and tries at most two answers. Review
+compiler-0.txt, typechecked.txt and proposal.patch in the review directory.
+A type check does not establish behavior. No generated binary runs and
+the working tree stays unchanged.
+
+### Check one integer expression across a trusted Cargo workspace
+
+From a clean Git checkout with a committed Cargo.lock and cached dependencies, run
+
+    python3 /path/to/tools/project_repair.py src/bounds.rs 2 x 'Limit x to 0 through 100' --worker /absolute/path/to/local-worker
+
+Supply comma-separated primitive integer inputs and select one complete expression
+line. Use only trusted projects. Cargo runs existing build scripts and tests with
+your account permissions. The temporary clone protects source edits but provides
+no security sandbox. Offline mode applies to Cargo dependency resolution.
+
+The tool checks all workspace targets, runs tests, and sends short diagnostics
+to the local worker for up to two proposals. It reconstructs arithmetic and
+selected integer method calls from an allowlist. It prints JSON with the diff
+and three warm Cargo test timings for passing versions. These measure the whole
+test command including startup. The tool never applies or publishes the diff.
+Run the regression tests with python3 -m unittest discover -s tools.
+
+### Verified local repair memory
+
+Project repair stores successful integer expressions under
+`~/.local/state/local-ai/repairs/verified.sqlite`. The key hashes the checkout
+path, target file and contents, line, inputs and task. A match runs through
+the expression filter, workspace checks and tests again before reuse.
+Changes in other files can invalidate a fix. In that case the worker gets
+the new failure as feedback. A cache hit saves model work, not test time.
+The cache stays local and contains plaintext code fragments.
+
+Run `python3 tools/evaluate_memory.py /absolute/path/to/local-worker` with
+the local model running. This temporary fixture measures a fresh proposal,
+a repeat with the worker unavailable, and a changed behavioral requirement.
+The report counts worker jobs, not individual model calls.

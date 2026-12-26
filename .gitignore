@@ -16,3 +16,5 @@
 *.diff
 /secrets/
 /private/
+
+__pycache__/

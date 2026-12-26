@@ -10,6 +10,8 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           WORKER_FMT = "${pkgs.rustfmt}/bin/rustfmt";
+          WORKER_RUSTC = "${pkgs.rustc}/bin/rustc";
+          WORKER_TIMEOUT = "${pkgs.coreutils}/bin/timeout";
           WORKER_DIFF = "${pkgs.diffutils}/bin/diff";
         };
         default = ask-fast;
