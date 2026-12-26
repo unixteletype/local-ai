@@ -108,6 +108,7 @@ fn bounded_helper() {
     assert!(helper("tests", &"a".repeat(8193)).is_err());
     assert!(helper("triage", "failed").unwrap().ends_with("failed"));
     assert!(helper("tests", "\n").is_err());
+    assert!(helper("review", &"é".repeat(4097)).is_err());
 }
 
 fn run() -> Result<()> {
