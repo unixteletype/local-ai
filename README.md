@@ -76,7 +76,9 @@ pub fn discount(pct: i32) -> i32 {
    reconstructs only allowed integer expressions before Cargo sees a change.
 3. The entire set must pass workspace checks and tests. Restoring any one
    original expression must make a check or test fail. This checks necessity
-   under the current suite. It cannot prove correctness for untested inputs.
+   under the current suite. It cannot prove correctness for untested inputs. The
+   coordinator also rejects unexpected untracked files in the temporary checkout;
+   Cargo build artifacts are isolated in its private Git directory.
 4. A fresh request to the same model reviews the goal and expressions without
    the plan or test results. Only an exact PASS permits a diff.
 5. Verified expressions are cached as a group in the local SQLite database
@@ -87,6 +89,26 @@ The command prints JSON. A successful run includes a `patch` for manual review.
 Failure returns a nonzero exit status. No edits are applied to the original tree
 or sent to GitHub. This on-demand command uses a private temporary worker queue,
 separate from any scheduled worker. Do not submit sensitive goals, code or test logs.
+
+## Ask the local model about a real repository
+
+From `local-ai`, run:
+
+```sh
+nix run '.#local-inspect' -- --repo . --path tools --term 'review_calls' --term 'audit' 'When is review repeated and what causes rejection?'
+```
+
+This reads the explicitly selected committed Git source, not working-tree edits.
+It searches literal terms and supplies bounded numbered excerpts to the existing
+loopback model. Output includes the commit, source evidence, cited advisory
+answer and elapsed inference time. Citations are checked for existence, not
+semantic correctness. `--search-only` returns evidence without loading a model.
+Only selected recognized text source types are searched; hidden/sensitive-looking
+paths, symlinks, binary and oversized files are skipped. Retrieval is bounded,
+not a complete semantic index or security scanner. Use only trusted repositories,
+explicit non-sensitive paths, and an endpoint verified to run locally; source
+content can itself contain secrets and model output is untrusted. No automatic
+edits, network tools, testing of repository code, or publication are performed.
 
 ## Reuse
 

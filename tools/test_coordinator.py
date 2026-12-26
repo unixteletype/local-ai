@@ -108,6 +108,17 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(retry["worker_jobs"], 2)
         self.assertIsNone(retry["patch"])
 
+    def test_untracked_source_withholds_patch(self):
+        original_code = self.roles.code
+        def create_extra(home, work, target, task, feedback):
+            (work / "src/unexpected.rs").write_text("// unexpected source\n")
+            return original_code(home, work, target, task, feedback)
+        self.roles.code = create_extra
+        with self.assertRaisesRegex(ValueError, "Untracked files"):
+            self.team()
+        self.assertNotIn("audit", [role for role, _ in self.roles.prompts])
+        self.assertEqual(run(["git", "status", "--porcelain"], self.root), "")
+
     def test_invalid_expression_is_never_built(self):
         self.roles.answers["units"] = 'units; panic!()'
         with patch("coordinator.evaluate", return_value={"failed": "test"}) as check:

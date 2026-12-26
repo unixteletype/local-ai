@@ -41,6 +41,13 @@
             exec ${pkgs.python3}/bin/python3 -EsB ${./tools}/coordinator.py --bin-dir ${ask-fast}/bin "$@"
           '';
         };
+        local-inspect = pkgs.writeShellApplication {
+          name = "local-inspect";
+          runtimeInputs = [ pkgs.git ];
+          text = ''
+            exec ${pkgs.python3}/bin/python3 -EsB ${./tools}/local_inspect.py --ask-fast ${ask-fast}/bin/ask-fast "$@"
+          '';
+        };
         default = ask-fast;
       });
   };

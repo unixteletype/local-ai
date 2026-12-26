@@ -125,6 +125,8 @@ class Roles:
 
 
 def check_tree(work, targets, sources):
+    if run(["git", "ls-files", "--others", "-z"], work):
+        raise ValueError("Untracked files in temporary checkout")
     changed = run(["git", "diff", "--no-ext-diff", "--name-only", "HEAD"], work).splitlines()
     if sorted(changed) != sorted(t.file for t in targets.values()):
         raise ValueError("Unexpected set of changed files")

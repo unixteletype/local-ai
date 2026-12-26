@@ -44,12 +44,17 @@ def run(cmd, cwd, env=None, timeout=120):
 
 def evaluate(work, *, benchmark=True):
     timings = []
+    env = dict(os.environ, RUST_TEST_NOCAPTURE="1")
+    # Temporary clones have a private Git directory. Keep Cargo products outside
+    # the source tree so any new untracked source can be detected separately.
+    if (work / '.git').is_dir():
+        env['CARGO_TARGET_DIR'] = str(work / '.git' / 'local-ai-target')
     for step in ['check', 'test']:
         cmd = ['cargo', step, '--workspace', '--all-targets', '--locked', '--offline', '--quiet']
         if step == 'check':
             cmd.append('--message-format=short')
         try:
-            output = run(cmd, work, dict(os.environ, RUST_TEST_NOCAPTURE="1"))
+            output = run(cmd, work, env)
             if step == 'test':
                 count = sum(map(int, re.findall(r'test result: ok\. (\d+) passed', output)))
                 if not count:
@@ -58,7 +63,7 @@ def evaluate(work, *, benchmark=True):
                     return {"tests": count}
                 for _ in range(3):
                     start = time.monotonic()
-                    run(cmd, work)
+                    run(cmd, work, env)
                     timings.append(round(1000 * (time.monotonic() - start), 2))
         except subprocess.CalledProcessError as e:
             lines = [s.strip() for s in e.stdout.splitlines()
