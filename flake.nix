@@ -14,6 +14,16 @@
           WORKER_TIMEOUT = "${pkgs.coreutils}/bin/timeout";
           WORKER_DIFF = "${pkgs.diffutils}/bin/diff";
         };
+        local-team = pkgs.writeShellApplication {
+          name = "local-team";
+          runtimeInputs = [ pkgs.cargo pkgs.rustc pkgs.stdenv.cc pkgs.git ];
+          text = ''
+            if [[ "$#" == 1 && "$1" == "--demo" ]]; then
+              exec ${pkgs.python3}/bin/python3 -EsB ${./tools}/evaluate_team.py ${ask-fast}/bin
+            fi
+            exec ${pkgs.python3}/bin/python3 -EsB ${./tools}/coordinator.py --bin-dir ${ask-fast}/bin "$@"
+          '';
+        };
         default = ask-fast;
       });
   };

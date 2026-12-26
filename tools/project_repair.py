@@ -1,4 +1,5 @@
 """Bounded expression repair for trusted, committed Rust projects on macOS."""
+from contextlib import contextmanager, closing
 import hashlib
 import sqlite3
 import argparse
@@ -41,7 +42,7 @@ def run(cmd, cwd, env=None, timeout=120):
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout
 
 
-def evaluate(work):
+def evaluate(work, *, benchmark=True):
     timings = []
     for step in ['check', 'test']:
         cmd = ['cargo', step, '--workspace', '--all-targets', '--locked', '--offline', '--quiet']
@@ -53,6 +54,8 @@ def evaluate(work):
                 count = sum(map(int, re.findall(r'test result: ok\. (\d+) passed', output)))
                 if not count:
                     raise ValueError('No behavioral tests ran')
+                if not benchmark:
+                    return {"tests": count}
                 for _ in range(3):
                     start = time.monotonic()
                     run(cmd, work)
@@ -66,9 +69,9 @@ def evaluate(work):
     return {'tests': count, 'warm_suite_ms': timings, 'median_ms': statistics.median(timings)}
 
 
-def repair(root, file, line, names, task, worker):
-    if not re.fullmatch(r'src/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.rs', file):
-        raise ValueError('Expected a Rust source path')
+@contextmanager
+def workspace(root):
+    """Check one exact clean Git snapshot. Run only with trusted Cargo projects."""
     if run(['git', 'status', '--porcelain'], root).strip():
         raise ValueError('Use a clean committed project')
     head = run(['git', 'rev-parse', 'HEAD'], root).strip()
@@ -77,6 +80,34 @@ def repair(root, file, line, names, task, worker):
         work = home / 'project'
         run(['git','clone','--quiet','--no-local','--no-checkout',str(root),str(work)],home)
         run(['git','checkout','--quiet','--detach',head],work)
+        yield home, work, head
+
+
+@contextmanager
+def memory():
+    cache = Path.home()/'.local/state/local-ai/repairs'
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(cache/'verified.sqlite')) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS fixes (key TEXT PRIMARY KEY, code TEXT NOT NULL)")
+        yield db
+
+
+def propose(worker, home, work, file, line, prompt, prefix, suffix):
+    """Submit a single job in the temporary queue and extract only the chosen line."""
+    env = dict(os.environ, HOME=str(home))
+    jid = run([worker, 'add', file, f'{line}:{line}', prompt], work, env).strip()
+    run([worker, 'once'], work, env, 140)
+    job = home/'.local/state/local-ai/jobs'/f'{int(jid)}.review'
+    candidate = (job/'after.rs').read_text()
+    if not candidate.startswith(prefix) or not candidate.endswith(suffix):
+        raise ValueError("Worker edited outside its target")
+    return candidate[len(prefix):len(candidate)-len(suffix)]
+
+
+def repair(root, file, line, names, task, worker):
+    if not re.fullmatch(r'src/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.rs', file):
+        raise ValueError('Expected a Rust source path')
+    with workspace(root) as (home, work, head):
         src = work / file
         if src.resolve() != src or not src.is_file():
             raise ValueError('Expected a regular file')
@@ -88,12 +119,8 @@ def repair(root, file, line, names, task, worker):
         indent = old[:len(old)-len(old.lstrip())]
         baseline = evaluate(work)
         history = [baseline]
-        env = dict(os.environ, HOME=str(home))
         key = hashlib.sha256(json.dumps([str(root.resolve()), file, line, original, names, task]).encode()).hexdigest()
-        cache = Path.home()/'.local/state/local-ai/repairs'
-        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with sqlite3.connect(cache/'verified.sqlite') as db:
-            db.execute("CREATE TABLE IF NOT EXISTS fixes (key TEXT PRIMARY KEY, code TEXT NOT NULL)")
+        with memory() as db:
             row = db.execute("SELECT code FROM fixes WHERE key=?", (key,)).fetchone()
         requests = 0
         for attempt in range(-1 if row else 0, 2):
@@ -104,18 +131,14 @@ def repair(root, file, line, names, task, worker):
                 raw = row[0]
             else:
                 requests += 1
-                feedback = history[-1].get("detail", history[-1]["failed"])
+                feedback = history[-1].get("detail") or history[-1].get("failed", "Baseline tests passed.")
                 mismatch = re.search(r"left: (-?\d+) right: (-?\d+)", feedback)
                 if mismatch:
                     feedback = f"Test failed. Left value = {mismatch[1]}. Right value = {mismatch[2]}. {task}"
                 prompt = (f'Replace only the expression. Return a single Rust expression without semicolon. '
                           f'Integer inputs: {names}. Use + - * % min max clamp or saturating arithmetic. '
-                          f'{task} Feedback: {feedback}')[:990]
-                jid = run([worker,'add',file,f'{line}:{line}',prompt],work,env).strip()
-                run([worker,'once'],work,env,140)
-                job = home/'.local/state/local-ai/jobs'/f'{int(jid)}.review'
-                candidate = (job/'after.rs').read_text()
-                raw = candidate[len(prefix):len(candidate)-len(suffix)]
+                          f'{task} Feedback: {feedback}').encode()[:990].decode(errors='ignore')
+                raw = propose(worker, home, work, file, line, prompt, prefix, suffix)
             try:
                 code = expression(raw, names)
             except (ValueError, SyntaxError):
@@ -129,7 +152,7 @@ def repair(root, file, line, names, task, worker):
                 if not patch or src.read_text()!=prefix+indent+code+'\n'+suffix:
                     raise ValueError('Unexpected source change')
                 if attempt >= 0:
-                    with sqlite3.connect(cache/'verified.sqlite') as db:
+                    with memory() as db:
                         db.execute("INSERT OR REPLACE INTO fixes VALUES (?,?)", (key, raw.strip()))
                 return dict(commit=head, history=history, patch=patch, worker_jobs=requests)
         return dict(commit=head, history=history, patch=None, worker_jobs=requests)

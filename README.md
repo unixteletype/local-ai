@@ -1,6 +1,9 @@
 # Local AI
 
-A small Rust command-line client for local language models. Pipe a short build error or code snippet to a helper and get a focused reply. One model can serve all three roles.
+Rust command-line tools for local inference and repair proposals. A single
+MLX server can handle planning, code generation and review in separate requests.
+The optional Python coordinator checks a proposed set of edits against a trusted
+Cargo workspace before returning a combined diff.
 
 ## Try it
 
@@ -19,13 +22,66 @@ For Cargo, run `cargo build --locked --release` and use `./target/release/ask-fa
 | --helper triage | Locate an actionable error in a short log |
 | --helper tests | Suggest two edge cases for a snippet |
 | --helper review | Flag a possible correctness issue |
+| --helper plan | Split a goal into per-function instructions as JSON |
+| --helper audit | Check proposed expressions against a goal and return PASS or FAIL |
 | --direct | Local Chat Completions, the default |
 | --solo | Send a per-request seed for MLX-LM versions that process seeded requests individually |
 | --gateway | Optional local LiteLLM Responses endpoint on port 14000 with model alias qwen |
 
-Helpers read up to 8192 bytes of UTF-8 from stdin and request at most 128 output tokens. They use direct inference only. Treat replies as suggestions. The client grants no filesystem or shell tools to the model. Redact sensitive inputs and check your server's logging and upstream routing. Never execute generated commands automatically.
+Helpers read up to 8192 bytes of UTF-8 from stdin and request at most 128 output tokens (256 for planning). They use direct inference only. Treat replies as suggestions. The client grants no filesystem or shell tools to the model. Redact sensitive inputs and check your server's logging and upstream routing. Never execute generated commands automatically.
 
 For interactive chat, omit the prompt. Use /clear and /exit. Add --stats for timing. For gateway mode set ASK_KEY_FILE to the path of a restricted, least-privilege token file outside the project. Keep secrets out of version control.
+
+## Coordinate a multi-file repair
+
+With the local model running, try a disposable order-pricing example. It creates
+a temporary Git repository, asks for two changes, checks the patch, then repeats
+the task using local memory. It needs no GitHub credentials.
+
+```sh
+nix run '.#local-team' -- --demo
+```
+
+For your own project, build the command in this repository first. Then run it
+from the root of a clean, **trusted** Cargo checkout with a committed Cargo.lock,
+cached dependencies and a failing test. Existing build scripts and tests run
+with your account permissions. The temporary clone is not a security sandbox.
+
+```sh
+nix build '.#local-team' -o result-team
+team="$PWD/result-team/bin/local-team"
+cd /path/to/orders
+"$team" 'Clamp discount percentages to 0 through 100 and quantities to 1 through 25 inclusive.' \
+  src/discount.rs:discount src/quantity.rs:quantity
+```
+
+Select two to four distinct files under `src/`. Each named function must have
+a simple three-line definition with primitive integer inputs and return type.
+
+```rust
+pub fn discount(pct: i32) -> i32 {
+    pct.max(0)
+}
+```
+
+1. You select the functions. Give each one a short, self-contained clause in the goal.
+   The planner assigns verbatim excerpts to the supplied function IDs. The
+   coordinator checks that the plan covers all IDs and numeric limits.
+2. The worker proposes one expression per function, sequentially. The coordinator
+   reconstructs only allowed integer expressions before Cargo sees a change.
+3. The entire set must pass workspace checks and tests. Restoring any one
+   original expression must make a check or test fail. This checks necessity
+   under the current suite. It cannot prove correctness for untested inputs.
+4. A fresh request to the same model reviews the goal and expressions without
+   the plan or test results. Only an exact PASS permits a diff.
+5. Verified expressions are cached as a group in the local SQLite database
+   described below. A hit skips planning and coding but repeats tests,
+   removal checks and review. A stale result can trigger up to two fresh rounds.
+
+The command prints JSON. A successful run includes a `patch` for manual review.
+Failure returns a nonzero exit status. No edits are applied to the original tree
+or sent to GitHub. This on-demand command uses a private temporary worker queue,
+separate from any scheduled worker. Do not submit sensitive goals, code or test logs.
 
 ## Reuse
 
