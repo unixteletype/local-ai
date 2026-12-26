@@ -127,10 +127,134 @@ fn bounded_helper() {
     assert!(helper("review", &"é".repeat(4097)).is_err());
 }
 
+// Buffer only a line at a time. The original response still enters history unchanged.
+struct TerminalText<W> {
+    inner: W,
+    pending: Vec<u8>,
+    fence: Option<(u8, usize)>,
+}
+
+impl<W: Write> TerminalText<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, pending: Vec::new(), fence: None }
+    }
+
+    fn emit_line(&mut self) -> io::Result<()> {
+        let bytes = std::mem::take(&mut self.pending);
+        let line = std::str::from_utf8(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() <= 3 {
+            let mark = trimmed.as_bytes().first().copied().unwrap_or_default();
+            if mark == b'`' || mark == b'~' {
+                let n = trimmed.bytes().take_while(|b| *b == mark).count();
+                if n >= 3 {
+                    if self.fence.is_none() {
+                        self.fence = Some((mark, n));
+                        return Ok(());
+                    }
+                    if self.fence.is_some_and(|(m, width)| m == mark && n >= width)
+                        && trimmed[n..].trim().is_empty() {
+                        self.fence = None;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if self.fence.is_some() || line.starts_with("    ") || line.starts_with('\t') {
+            return self.inner.write_all(&bytes);
+        }
+        let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+        let prose = if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+            trimmed[hashes + 1..].trim_start_matches(' ')
+        } else { line };
+        let mut rest = prose;
+        let mut rendered = String::new();
+        while let Some((before, after)) = rest.split_once('`') {
+            let Some((code, tail)) = after.split_once('`') else { break; };
+            rendered.push_str(&unbold(before));
+            rendered.push_str(code);
+            rest = tail;
+        }
+        rendered.push_str(&unbold(rest));
+        self.inner.write_all(rendered.as_bytes())
+    }
+}
+
+fn unbold(mut text: &str) -> String {
+    let mut out = String::new();
+    while let Some((before, after)) = text.split_once("**") {
+        let Some((bold, tail)) = after.split_once("**") else { break; };
+        out.push_str(before);
+        out.push_str(bold);
+        text = tail;
+    }
+    out.push_str(text);
+    out
+}
+
+impl<W: Write> Write for TerminalText<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for part in buf.split_inclusive(|b| *b == b'\n') {
+            self.pending.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.emit_line()?;
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+}
+
+#[test]
+fn terminal_display_removes_markup_but_preserves_code() {
+    let mut out = TerminalText::new(Vec::new());
+    for piece in ["### A **hash", " map**\nUse `dict`.\n", "```py\n# Keep comment\n", "x = 2 ** 3\n", "```\nDone.\n"] {
+        out.write_all(piece.as_bytes()).unwrap();
+    }
+    out.flush().unwrap();
+    assert_eq!(String::from_utf8(out.inner).unwrap(),
+               "A hash map\nUse dict.\n# Keep comment\nx = 2 ** 3\nDone.\n");
+}
+
+fn initial_history(plain: bool) -> Vec<Value> {
+    if plain {
+        vec![json!({"role":"system", "content":"You are a concise terminal assistant. Answer in plain text, not Markdown. Avoid Markdown headings, bold markers, inline backticks and tables in prose. Use short paragraphs and simple numbered lists. When code is requested, put the necessary code in a fenced block so the terminal preserves it verbatim. Keep explanations brief unless asked for more."})]
+    } else {
+        Vec::new()
+    }
+}
+
+fn trim_history(history: &mut Vec<Value>, plain: bool) {
+    let start = usize::from(plain);
+    if history.len() > start + 8 {
+        history.drain(start..start + 2);
+    }
+}
+
+#[test]
+fn terminal_chat_style_survives_history_trimming() {
+    let mut history = initial_history(true);
+    assert_eq!(history[0]["role"], "system");
+    assert!(history[0]["content"].as_str().unwrap().contains("plain text"));
+    assert!(initial_history(false).is_empty());
+    for i in 0..7 {
+        history.push(json!({"role":"user","content":format!("q{i}")}));
+        history.push(json!({"role":"assistant","content":format!("a{i}")}));
+        trim_history(&mut history, true);
+    }
+    assert_eq!(history.len(), 9);
+    assert_eq!(history[0]["role"], "system");
+    assert_eq!(history[1]["content"], "q3");
+    assert_eq!(history[8]["content"], "a6");
+}
+
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut role = None;
     let mut stats = false;
+    let mut markdown = false;
     let mut direct = true;
     let mut solo = false;
     let mut limit = 2048u32;
@@ -139,7 +263,7 @@ fn run() -> Result<()> {
         match a.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "ask-fast --helper triage|tests|review|plan|audit < input\nask-fast [--direct | --solo | --gateway] [--stats] [--max-tokens N] [--] [prompt...]"
+                    "ask-fast --helper triage|tests|review|plan|audit < input\nask-fast [--direct | --solo | --gateway] [--stats] [--markdown] [--max-tokens N] [--] [prompt...]"
                 );
                 return Ok(());
             }
@@ -151,6 +275,7 @@ fn run() -> Result<()> {
                 solo = true;
             }
             "--stats" => stats = true,
+            "--markdown" => markdown = true,
             "--max-tokens" => limit = args.next().ok_or("Missing limit")?.parse()?,
             "--" => {
                 words.extend(args);
@@ -187,7 +312,8 @@ fn run() -> Result<()> {
         .timeout_global(Some(Duration::from_secs(120)))
         .build()
         .into();
-    let mut history = Vec::new();
+    let plain = direct && words.is_empty() && !markdown;
+    let mut history = initial_history(plain);
     loop {
         let question = if words.is_empty() {
             print!("You > ");
@@ -199,7 +325,7 @@ fn run() -> Result<()> {
             match line.trim() {
                 "/exit" | "/quit" => break,
                 "/clear" => {
-                    history.clear();
+                    history = initial_history(plain);
                     continue;
                 }
                 "" => continue,
@@ -238,19 +364,18 @@ fn run() -> Result<()> {
 
             agent.post("http://127.0.0.1:14000/v1/responses").header("Authorization",format!("Bearer {}",key.trim())).send_json(json!({"model":"qwen","input":history,"stream":true,"store":false,"max_output_tokens":limit}))?
         };
-        let answer = stream(
-            BufReader::new(res.body_mut().as_reader()),
-            io::stdout().lock(),
-            start,
-            stats,
-        )?;
+        let answer = if plain {
+            stream(BufReader::new(res.body_mut().as_reader()),
+                   TerminalText::new(io::stdout().lock()), start, stats)?
+        } else {
+            stream(BufReader::new(res.body_mut().as_reader()),
+                   io::stdout().lock(), start, stats)?
+        };
         if !words.is_empty() {
             break;
         }
         history.push(json!({"role":"assistant","content":answer}));
-        if history.len() > 8 {
-            history.drain(..2);
-        }
+        trim_history(&mut history, plain);
     }
     Ok(())
 }

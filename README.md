@@ -30,7 +30,11 @@ For Cargo, run `cargo build --locked --release` and use `./target/release/ask-fa
 
 Helpers read up to 8192 bytes of UTF-8 from stdin and request at most 128 output tokens (256 for planning). They use direct inference only. Treat replies as suggestions. The client grants no filesystem or shell tools to the model. Redact sensitive inputs and check your server's logging and upstream routing. Never execute generated commands automatically.
 
-For interactive chat, omit the prompt. Use /clear and /exit. Add --stats for timing. For gateway mode set ASK_KEY_FILE to the path of a restricted, least-privilege token file outside the project. Keep secrets out of version control.
+For interactive chat, omit the prompt. Direct interactive chat requests concise
+plain text by default and the terminal renders common headings, bold text, inline
+code and fenced code without visible markup. Code inside fences is preserved.
+Pass `--markdown` to restore raw streaming output. Other Markdown constructs may remain. One-shot prompts and machine helpers are
+unchanged. Use /clear and /exit. Add --stats for timing. For gateway mode set ASK_KEY_FILE to the path of a restricted, least-privilege token file outside the project. Keep secrets out of version control.
 
 ## Coordinate a multi-file repair
 
